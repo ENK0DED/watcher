@@ -16,6 +16,7 @@
 - A stalled subscriber can queue up to 16 batches or 16,384 events. Overflow and native event loss produce a callback error. Rescan the directory to reconcile changes. Linux and Android attempt to rebuild recursive watches after kernel overflow. If registration fails, unsubscribe the affected listeners, resolve the error and subscribe again before rescanning.
 - Filtered recursive watches on Linux and Android skip ignored subtrees, avoid symlink loops and begin registering new folders before debounce completes. A file that disappears before registration can still be missed.
 - Renames continue to use delete and create events. The watcher now handles undirected rename notifications and coalesces duplicate deletes in a batch. Filtered directory swaps and rotations retain their descendant watches.
+- On macOS, rename notifications take precedence over creation flags for the same path in a batch. When a regular file predates the watch and was written after it started, the watcher uses its timestamps to distinguish an update from a create.
 
 ### Compatibility
 
