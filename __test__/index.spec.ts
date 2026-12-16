@@ -155,8 +155,6 @@ describe('watcher', () => {
     } catch {
       // Ignore cleanup errors
     }
-
-    await sleep(500);
   });
 
   describe('files', () => {

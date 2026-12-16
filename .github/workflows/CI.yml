@@ -36,17 +36,19 @@ jobs:
         with:
           components: clippy, rustfmt
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
       - name: Oxlint
         run: bunx oxlint
       - name: Oxfmt
         run: bunx oxfmt --check
-      - name: Type check
+      - name: Type check source, declarations and tests with Bun
         run: bun run typecheck
       - name: Cargo fmt
         run: cargo fmt -- --check
       - name: Clippy
-        run: cargo clippy
+        run: cargo clippy --locked --all-targets
+      - name: Rust tests
+        run: cargo test --locked
 
   build:
     strategy:
@@ -101,11 +103,11 @@ jobs:
             ~/.napi-rs
             .cargo-cache
             target/
-          key: ${{ matrix.settings.target }}-cargo-${{ matrix.settings.host }}
+          key: ${{ matrix.settings.target }}-cargo-${{ matrix.settings.host }}-${{ hashFiles('Cargo.lock') }}
       - uses: mlugg/setup-zig@v2
         if: ${{ contains(matrix.settings.target, 'musl') }}
         with:
-          version: 0.15.2
+          version: 0.17.1
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@v2
         if: ${{ contains(matrix.settings.target, 'musl') }}
@@ -113,15 +115,14 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           tool: cargo-zigbuild
-      - name: Setup toolchain
-        run: ${{ matrix.settings.setup }}
-        if: ${{ matrix.settings.setup }}
-        shell: bash
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
       - name: Build
         run: ${{ matrix.settings.build }}
         shell: bash
+      - name: Check generated loader and declarations
+        if: matrix.settings.target == 'x86_64-unknown-linux-gnu'
+        run: git diff --exit-code -- binding.js binding.d.ts
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -142,17 +143,17 @@ jobs:
             target: x86_64-pc-windows-msvc
           # - host: windows-11-arm
           #   target: aarch64-pc-windows-msvc
-          # - host: macos-latest
-          #   target: aarch64-apple-darwin
-          # - host: macos-15-intel
-          #   target: x86_64-apple-darwin
+          - host: macos-latest
+            target: aarch64-apple-darwin
+          - host: macos-26-intel
+            target: x86_64-apple-darwin
     runs-on: ${{ matrix.settings.host }}
     steps:
       - uses: actions/checkout@v7
       - name: Setup bun
         uses: oven-sh/setup-bun@v2
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
@@ -184,22 +185,17 @@ jobs:
       - name: Output docker params
         id: docker
         run: |
-          bun -e "
-            if ('${{ matrix.target }}'.startsWith('aarch64')) {
-              console.log('PLATFORM=linux/arm64')
-            } else {
-              console.log('PLATFORM=linux/amd64')
-            }
-          " >> $GITHUB_OUTPUT
-          bun -e "
-            if ('${{ matrix.target }}'.endsWith('-musl')) {
-              console.log('IMAGE=oven/bun:alpine')
-            } else {
-              console.log('IMAGE=oven/bun:slim')
-            }
-          " >> $GITHUB_OUTPUT
+          case "${{ matrix.target }}" in
+            aarch64-*) echo "PLATFORM=linux/arm64" ;;
+            *) echo "PLATFORM=linux/amd64" ;;
+          esac >> "$GITHUB_OUTPUT"
+          case "${{ matrix.target }}" in
+            *-musl) image=alpine ;;
+            *) image=slim ;;
+          esac
+          echo "IMAGE=oven/bun:$(bun --version)-$image" >> "$GITHUB_OUTPUT"
       - name: Install dependencies
-        run: bun install --force
+        run: bun install --frozen-lockfile
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
@@ -210,6 +206,23 @@ jobs:
         shell: bash
       - name: Test bindings
         run: docker run --rm -v ${{ github.workspace }}:${{ github.workspace }} -w ${{ github.workspace }} --platform ${{ steps.docker.outputs.PLATFORM }} ${{ steps.docker.outputs.IMAGE }} bun test
+
+  test-node-binding:
+    name: Test Node.js ${{ matrix.node }}
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [24, 26]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: bindings-x86_64-unknown-linux-gnu
+      - run: npm run test:node
 
   publish:
     name: Publish
@@ -222,6 +235,7 @@ jobs:
       - build
       - test-macos-windows-binding
       - test-linux-binding
+      - test-node-binding
     steps:
       - uses: actions/checkout@v7
       - name: Setup bun
@@ -229,9 +243,9 @@ jobs:
       - name: Setup node
         uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
 
       - name: Download all artifacts
         uses: actions/download-artifact@v8
@@ -241,13 +255,17 @@ jobs:
         run: bun create-npm-dirs
       - name: Move artifacts
         run: bun artifacts
+      - name: Test packed npm installation
+        run: bash scripts/check-package.sh
       - name: List packages
         run: ls -R ./npm
         shell: bash
       # Trusted publishing authenticates with the workflow's OIDC token instead of an npm token, and needs npm 11.5.1 or later
       - name: Update npm
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: npm install -g npm@latest
       - name: Publish
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           if git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+$";
           then

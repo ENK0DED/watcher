@@ -1,6 +1,6 @@
 {
   "name": "@enk0ded/watcher",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A high-performance file system watcher for Node.js, written in Rust and exposed via N-API bindings",
   "keywords": [
     "file system",
@@ -15,7 +15,9 @@
   },
   "files": [
     "index.d.ts",
-    "index.js"
+    "index.js",
+    "binding.js",
+    "binding.d.ts"
   ],
   "type": "module",
   "main": "index.js",
@@ -26,23 +28,28 @@
   },
   "scripts": {
     "artifacts": "napi artifacts",
-    "build": "napi build --platform --esm --release",
-    "build:debug": "napi build --platform --esm",
+    "build": "napi build --platform --esm --js binding.js --dts binding.d.ts --release",
+    "build:debug": "napi build --platform --esm --js binding.js --dts binding.d.ts",
     "create-npm-dirs": "napi create-npm-dirs",
     "format": "oxfmt && cargo fmt",
     "lint": "oxlint --fix",
     "prepublishOnly": "napi prepublish -t npm",
-    "preversion": "napi build --platform --esm && git add .",
-    "typecheck": "tsc -p . && tsc -p __test__",
-    "version": "napi version"
+    "typecheck": "bun check -p . && bun check -p __test__",
+    "version": "napi build --platform --esm --js binding.js --dts binding.d.ts && napi version && git add -- binding.js binding.d.ts",
+    "test:node": "node --test --test-concurrency=1 __test__/node.ts __test__/stress.ts",
+    "bench": "node benchmarks/watch.ts",
+    "profile": "node --expose-gc benchmarks/profile.ts"
   },
   "devDependencies": {
-    "@napi-rs/cli": "^3.10.9",
-    "@types/bun": "latest",
-    "oxfmt": "^0.75.0",
-    "oxlint": "^1.90.0",
-    "oxlint-tsgolint": "^7.0.2005",
-    "typescript": "^7.0.2"
+    "@napi-rs/cli": "^3.12.0",
+    "@parcel/watcher": "^2.6.0",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.12",
+    "chokidar": "^6.0.1",
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "typescript": "7.1.1-rc"
   },
   "napi": {
     "binaryName": "watcher",
@@ -60,5 +67,5 @@
   "engines": {
     "node": ">=24"
   },
-  "packageManager": "bun@1.4.4"
+  "packageManager": "bun@1.4.5"
 }
