@@ -2,6 +2,8 @@
 
 mod backend;
 mod delivery;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod fsevents;
 mod tree;
 
 use std::collections::HashMap;
@@ -207,6 +209,8 @@ fn install(key: &Arc<Key>, globs: &Arc<GlobSet>, tree: &Arc<Mutex<tree::Tree>>, 
   let timeout = Duration::from_millis(key.debounce_ms.into());
   let tick = (timeout / 4).min(Duration::from_millis(100));
   let pending = activity.clone();
+  #[cfg(target_os = "macos")]
+  let started = std::time::SystemTime::now();
   let handler = move |result: DebounceEventResult| {
     let mut batch = match result {
       Ok(batch) => batch,
@@ -234,6 +238,8 @@ fn install(key: &Arc<Key>, globs: &Arc<GlobSet>, tree: &Arc<Mutex<tree::Tree>>, 
       report(&listeners, &format!("Failed to update directory watches: {error}. Unsubscribe before subscribing again, then rescan the watched directory."));
     }
     pending.lock().unwrap().delivered(delivery, timeout, tick);
+    #[cfg(target_os = "macos")]
+    fsevents::normalize(&mut batch, started);
     let (events, rescan) = collect_events(&batch, &filter, &settings.root);
     if rescan {
       report(&listeners, "File system events may have been lost. Rescan the watched directory.");
