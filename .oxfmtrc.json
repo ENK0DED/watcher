@@ -4,5 +4,5 @@
   "singleQuote": true,
   "trailingComma": "all",
   "sortPackageJson": true,
-  "ignorePatterns": ["index.d.ts", "index.js"]
+  "ignorePatterns": ["binding.d.ts", "binding.js"]
 }

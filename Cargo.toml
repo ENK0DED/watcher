@@ -13,10 +13,13 @@ crate-type = ["cdylib"]
 [dependencies]
 dunce = "1"
 globset = "0.4"
-napi = { version = "3", default-features = false, features = ["napi10"] }
-napi-derive = "3"
-notify = "8"
-notify-debouncer-full = "0.7"
+napi = { version = "3.17", default-features = false, features = ["napi10"] }
+napi-derive = "3.8"
+notify = "9"
+notify-debouncer-full = "0.8"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+walkdir = "3.1"
 
 [build-dependencies]
 napi-build = "2"

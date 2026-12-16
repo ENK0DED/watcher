@@ -1,101 +1,111 @@
 #![deny(clippy::all)]
 
+mod backend;
+mod delivery;
+mod tree;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use delivery::{Batch, Listener};
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use napi::Env;
 use napi::bindgen_prelude::*;
-use napi::threadsafe_function::ThreadsafeFunctionCallMode;
-use napi::{Env, ValueType};
 use napi_derive::napi;
 use notify::event::{ModifyKind, RenameMode};
-use notify::{EventKind, RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
+use notify::{EventKind, RecursiveMode};
+use notify_debouncer_full::{Config, DebounceEventResult, DebouncedEvent, Debouncer, NoCache, file_id};
 
-/// A file system event
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone)]
 pub struct WatchEvent {
   pub path: String,
   #[napi(js_name = "type", ts_type = "'create' | 'update' | 'delete'")]
-  pub event_type: String,
+  pub event_type: &'static str,
 }
 
-/// Options for configuring the watcher
-#[napi(object)]
-#[derive(Debug, Clone, Default)]
-pub struct WatchOptions {
-  /// Patterns to ignore (file paths or glob patterns). Ignoring a directory also ignores everything inside it.
-  pub ignore: Option<Vec<String>>,
-}
-
-/// Callback result type for the watcher
 #[napi(object, object_from_js = false)]
-#[derive(Debug)]
 pub struct WatchCallbackResult {
   pub error: Option<Error>,
   pub events: Vec<WatchEvent>,
 }
 
-/// An active subscription that can be unsubscribed
-#[napi]
-pub struct Subscription {
+#[derive(Hash, Eq, PartialEq)]
+struct Key {
+  root: PathBuf,
+  identity: file_id::FileId,
+  created: Option<std::time::SystemTime>,
+  ignore: Vec<String>,
+  recursive: bool,
+  debounce_ms: u32,
+}
+
+type Listeners = Arc<Mutex<HashMap<u64, Listener>>>;
+type NativeWatcher = Debouncer<backend::Backend, NoCache>;
+
+struct Group {
   id: u64,
-  running: Arc<AtomicBool>,
+  listeners: Listeners,
+  tree: Arc<Mutex<tree::Tree>>,
 }
 
-#[napi]
-impl Subscription {
-  /// Stop watching for file system changes
-  #[napi]
-  pub fn unsubscribe(&mut self, env: Env) -> Result<()> {
-    self.running.store(false, Ordering::SeqCst);
-    // Drop the debouncer to stop receiving events
-    Watchers::of(&env)?.active.remove(&self.id);
-    Ok(())
-  }
-}
-
-/// Running watchers by subscription ID, held as per-environment instance data. A watcher keeps running if its subscription
-/// is garbage collected without being unsubscribed, and all of them stop when the environment shuts down.
+// The environment owns the groups even if JS garbage collects the subscription.
 #[derive(Default)]
 struct Watchers {
   next_id: u64,
-  active: HashMap<u64, Debouncer<RecommendedWatcher, NoCache>>,
+  groups: HashMap<Arc<Key>, Vec<Group>>,
 }
 
 impl Watchers {
-  /// Get the watchers for an environment, creating them on first use
   fn of(env: &Env) -> Result<&'static mut Self> {
     if let Some(watchers) = env.get_instance_data::<Self>()? {
       return Ok(watchers);
     }
-
     env.set_instance_data(Self::default(), (), |_| {})?;
-    env.get_instance_data::<Self>()?.ok_or_else(|| Error::new(Status::GenericFailure, "Failed to store watchers"))
+    env.get_instance_data::<Self>()?.ok_or_else(|| Error::from_reason("Failed to store watchers"))
   }
 }
 
-/// Throw a JS `TypeError` and return the error that tells napi-rs an exception is already pending
-fn throw_type_error(env: &Env, message: &str) -> Error {
-  match env.throw_type_error(message, Some(Status::InvalidArg.as_ref())) {
-    Ok(()) => Error::new(Status::PendingException, ""),
-    Err(error) => error,
-  }
+#[napi]
+pub struct NativeSubscription {
+  group_id: u64,
+  key: Arc<Key>,
+  id: u64,
 }
 
-/// Convert a JS argument, throwing a `TypeError` with `message` if it isn't of the `expected` type
-fn convert_arg<T: FromNapiValue>(env: &Env, value: &Unknown, expected: ValueType, message: &str) -> Result<T> {
-  if value.get_type()? != expected {
-    return Err(throw_type_error(env, message));
+#[napi]
+impl NativeSubscription {
+  #[napi]
+  pub fn unsubscribe(&self, env: Env) -> Result<()> {
+    let groups = &mut Watchers::of(&env)?.groups;
+    if let Some(matching) = groups.get_mut(&self.key)
+      && let Some(index) = matching.iter().position(|g| g.id == self.group_id)
+    {
+      let group = &matching[index];
+      let mut listeners = group.listeners.lock().unwrap();
+      listeners.remove(&self.id);
+      if listeners.is_empty() {
+        drop(listeners);
+        matching.remove(index);
+        if matching.is_empty() {
+          groups.remove(&self.key);
+        }
+      }
+    }
+    Ok(())
   }
 
-  // SAFETY: `value` is an argument of the current call, so its env and handle are valid. With the type checked, this can
-  // only fail for an object with a property of the wrong type, and the error names that property.
-  unsafe { value.cast() }.map_err(|e| throw_type_error(env, &e.reason))
+  #[napi]
+  pub fn set_referenced(&self, env: Env, referenced: bool) -> Result<()> {
+    if let Some(group) = Watchers::of(&env)?.groups.get(&self.key).and_then(|groups| groups.iter().find(|g| g.id == self.group_id))
+      && let Some(listener) = group.listeners.lock().unwrap().get_mut(&self.id)
+    {
+      listener.set_referenced(&env, referenced)?;
+    }
+    Ok(())
+  }
 }
 
 /// Build a GlobSet from ignore patterns
@@ -130,104 +140,219 @@ fn should_ignore(path: &Path, glob_set: &GlobSet, base_path: &Path) -> bool {
 }
 
 /// Convert a notify event kind to our event type for the path at `path_index`
-fn event_kind_to_type(kind: &EventKind, path_index: usize) -> Option<&'static str> {
+fn event_kind_to_type(kind: &EventKind, path_index: usize, path: &Path) -> Option<&'static str> {
   match kind {
     EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => Some("create"),
     EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => Some("delete"),
     // The debouncer joins both halves of a rename into one event with paths `[from, to]`
     EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => Some(if path_index == 0 { "delete" } else { "create" }),
+    // FSEvents can report each side without a tracker or direction. Inspect the
+    // entry itself so a dangling symlink is still classified as a destination.
+    EventKind::Modify(ModifyKind::Name(RenameMode::Any)) => match path.symlink_metadata() {
+      Ok(_) => Some("create"),
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some("delete"),
+      Err(_) => Some("update"),
+    },
     EventKind::Modify(_) => Some("update"),
     EventKind::Access(_) | EventKind::Any | EventKind::Other => None,
   }
 }
 
-/// Subscribe to file system changes in a directory
-///
-/// # Arguments
-/// * `directory` - The directory path to watch
-/// * `callback` - Function called with `{ error, events }` when changes occur
-/// * `options` - Optional configuration including ignore patterns
-///
-/// # Returns
-/// A subscription that keeps watching until `unsubscribe()` is called
-#[napi(ts_args_type = "directory: string, callback: (result: WatchCallbackResult) => void, options?: WatchOptions")]
-pub fn subscribe(env: Env, directory: Unknown, callback: Unknown, options: Option<Unknown>) -> Result<Subscription> {
-  // Arguments of the wrong type throw a `TypeError`, invalid values a plain `Error`
-  let directory: String = convert_arg(&env, &directory, ValueType::String, "Directory path must be a string")?;
-  let callback: Function<WatchCallbackResult, ()> = convert_arg(&env, &callback, ValueType::Function, "Callback must be a function")?;
-  let options: Option<WatchOptions> = options.map(|options| convert_arg(&env, &options, ValueType::Object, "Options must be an object")).transpose()?;
-
-  if directory.is_empty() {
-    return Err(Error::new(Status::InvalidArg, "Directory path cannot be empty"));
-  }
-
-  let path = PathBuf::from(&directory);
-
-  if !path.exists() {
-    return Err(Error::new(Status::InvalidArg, format!("Directory does not exist: {}", directory)));
-  }
-
-  if !path.is_dir() {
-    return Err(Error::new(Status::InvalidArg, format!("Path is not a directory: {}", directory)));
-  }
-
-  let base_path = dunce::canonicalize(&path).map_err(|e| Error::new(Status::GenericFailure, format!("Failed to canonicalize path: {}", e)))?;
-
-  // Build glob set for ignore patterns
-  let glob_set = build_glob_set(options.and_then(|o| o.ignore).as_deref().unwrap_or_default())?;
-
-  // Create threadsafe function for calling back to JS
-  let tsfn = callback.build_threadsafe_function().build()?;
-  let running = Arc::new(AtomicBool::new(true));
-  let running_clone = Arc::clone(&running);
-  let base_path_clone = base_path.clone();
-
-  // Convert debounced events and pass them to the callback
-  let event_handler = move |result: DebounceEventResult| {
-    if !running_clone.load(Ordering::SeqCst) {
-      return;
+// Cache parent decisions only for this batch. Paths can be renamed between batches.
+fn collect_events<'a>(batch: &'a [DebouncedEvent], globs: &GlobSet, base: &Path) -> (Vec<(std::time::Instant, WatchEvent)>, bool) {
+  let mut needs_rescan = false;
+  let mut events = Vec::new();
+  let mut removed = std::collections::HashSet::new();
+  let mut parents: HashMap<&'a Path, bool> = HashMap::new();
+  for item in batch {
+    if item.need_rescan() {
+      needs_rescan = true;
+      continue;
     }
-
-    match result {
-      Ok(debounced_events) => {
-        let mut events = Vec::new();
-
-        for debounced_event in debounced_events {
-          let event = debounced_event.event;
-
-          for (path_index, path) in event.paths.iter().enumerate() {
-            if let Some(event_type) = event_kind_to_type(&event.kind, path_index)
-              && !should_ignore(path, &glob_set, &base_path_clone)
-            {
-              // Strip the Windows extended-length path prefix where that's safe
-              events.push(WatchEvent { path: dunce::simplified(path).to_string_lossy().into_owned(), event_type: event_type.to_string() });
-            }
-          }
-        }
-
-        if !events.is_empty() {
-          tsfn.call(WatchCallbackResult { error: None, events }, ThreadsafeFunctionCallMode::NonBlocking);
+    for (index, path) in item.paths.iter().enumerate() {
+      let Some(event_type) = event_kind_to_type(&item.kind, index, path) else { continue };
+      if !globs.is_empty() && path != base {
+        let ignored_parent = path.parent().is_some_and(|parent| *parents.entry(parent).or_insert_with(|| should_ignore(parent, globs, base)));
+        if ignored_parent || globs.is_match(path) || path.strip_prefix(base).is_ok_and(|relative| globs.is_match(relative)) {
+          continue;
         }
       }
+      // A move can arrive via both the parent and a shallow child watch.
+      if event_type == "delete" && !removed.insert(path) {
+        continue;
+      }
+      if event_type == "create" {
+        removed.remove(path);
+      }
+      events.push((item.time, WatchEvent { path: dunce::simplified(path).to_string_lossy().into_owned(), event_type }));
+    }
+  }
+  (events, needs_rescan)
+}
+
+fn report(listeners: &Listeners, message: &str) {
+  for listener in listeners.lock().unwrap().values() {
+    listener.send(Batch::Error(message.to_owned()));
+  }
+}
+
+fn install(key: &Arc<Key>, globs: &Arc<GlobSet>, tree: &Arc<Mutex<tree::Tree>>, subscribers: &Listeners) -> Result<()> {
+  // Retired streams can still drain raw events after a restart. Only the
+  // installed stream's activity should determine whether the group can share.
+  let activity = backend::Activity::default();
+  let weak = Arc::downgrade(tree);
+  let settings = key.clone();
+  let filter = globs.clone();
+  let listeners = subscribers.clone();
+  let timeout = Duration::from_millis(key.debounce_ms.into());
+  let tick = (timeout / 4).min(Duration::from_millis(100));
+  let pending = activity.clone();
+  let handler = move |result: DebounceEventResult| {
+    let mut batch = match result {
+      Ok(batch) => batch,
       Err(errors) => {
-        let error_msg = errors.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ");
-        tsfn.call(WatchCallbackResult { error: Some(Error::new(Status::GenericFailure, error_msg)), events: vec![] }, ThreadsafeFunctionCallMode::NonBlocking);
+        report(&listeners, &errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "));
+        return;
       }
+    };
+    // A raw event arriving during registration belongs to a later batch.
+    let delivery = std::time::Instant::now();
+    let Some(tree) = weak.upgrade() else { return };
+    // A recursive inotify walk only adds missing watches. It cannot remove
+    // directories moved outside the root during overflow. Replace the whole
+    // stream: unwatching a large tree can itself overflow the old queue with
+    // IN_IGNORED events. Debouncer drops are nonblocking, even on this thread.
+    let restart =
+      cfg!(any(target_os = "linux", target_os = "android")) && settings.recursive && filter.is_empty() && batch.iter().any(|event| event.need_rescan());
+    let refreshed = if restart {
+      install(&settings, &filter, &tree, &listeners).map_err(|error| error.to_string())
+    } else {
+      tree.lock().unwrap().refresh(&settings, &filter, &mut batch).map_err(|error| error.to_string())
+    };
+    if let Err(error) = refreshed {
+      *pending.lock().unwrap() = backend::Window::Incomplete;
+      report(&listeners, &format!("Failed to update directory watches: {error}. Unsubscribe before subscribing again, then rescan the watched directory."));
+    }
+    pending.lock().unwrap().delivered(delivery, timeout, tick);
+    let (events, rescan) = collect_events(&batch, &filter, &settings.root);
+    if rescan {
+      report(&listeners, "File system events may have been lost. Rescan the watched directory.");
+    }
+    let listeners = listeners.lock().unwrap();
+    let mut subscribers = listeners.values();
+    let Some(last) = subscribers.next() else { return };
+    for listener in subscribers {
+      // Do not replay an earlier subscriber's pending changes to a new one.
+      let changes: Vec<_> = events.iter().filter(|(time, _)| *time >= listener.since).map(|(_, event)| event.clone()).collect();
+      if !changes.is_empty() {
+        listener.send(Batch::Changes(changes));
+      }
+    }
+    // Move the original strings into the last queue. A single listener never clones them.
+    let changes: Vec<_> = events.into_iter().filter(|(time, _)| *time >= last.since).map(|(_, event)| event).collect();
+    if !changes.is_empty() {
+      last.send(Batch::Changes(changes));
     }
   };
+  // A sleeping debouncer only checks for shutdown on its next tick.
+  let config = Config::default().with_timeout(timeout).with_tick_rate(tick);
+  let (watcher, native) = backend::create(
+    config,
+    handler,
+    activity.clone(),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    tree::registration(tree, key, globs)?,
+  )
+  .map_err(|e| Error::from_reason(format!("Failed to create watcher: {e}")))?;
+  let mut tree = tree.lock().unwrap();
+  tree
+    .install(watcher, native, key, globs, |error| {
+      *activity.lock().unwrap() = backend::Window::Incomplete;
+      report(subscribers, &format!("Failed to watch a subdirectory: {error}"));
+    })
+    .map_err(|e| Error::from_reason(format!("Failed to watch directory: {e}")))?;
+  tree.activity = activity;
+  Ok(())
+}
 
-  // Create debounced watcher with 100ms debounce time. The file ID cache is skipped: it only stitches the two halves of a
-  // rename together, which we report as a delete and a create either way, and filling it scans the whole tree on macOS and Windows
-  let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, _>(Duration::from_millis(100), None, event_handler, NoCache, notify::Config::default())
-    .map_err(|e| Error::new(Status::GenericFailure, format!("Failed to create watcher: {}", e)))?;
-
-  // Start watching the directory
-  debouncer.watch(&base_path, RecursiveMode::Recursive).map_err(|e| Error::new(Status::GenericFailure, format!("Failed to watch directory: {}", e)))?;
-
+#[napi]
+pub fn watch(
+  env: Env,
+  directory: PathBuf,
+  callback: Function<Vec<WatchCallbackResult>, ()>,
+  mut ignore: Vec<String>,
+  recursive: bool,
+  debounce_ms: u32,
+) -> Result<NativeSubscription> {
+  if directory.as_os_str().is_empty() {
+    return Err(Error::new(Status::InvalidArg, "Directory path cannot be empty"));
+  }
+  if debounce_ms == 0 {
+    return Err(Error::new(Status::InvalidArg, "debounceMs must be positive"));
+  }
+  let root = dunce::canonicalize(&directory).map_err(|e| {
+    if e.kind() == std::io::ErrorKind::NotFound {
+      Error::new(Status::InvalidArg, format!("Directory does not exist: {}", directory.display()))
+    } else {
+      Error::from_reason(format!("Failed to canonicalize path: {e}"))
+    }
+  })?;
+  let metadata = root.metadata()?;
+  if !metadata.is_dir() {
+    return Err(Error::new(Status::InvalidArg, format!("Path is not a directory: {}", directory.display())));
+  }
+  ignore.sort_unstable();
+  ignore.dedup();
+  // A directory may have been replaced while the original watch remains
+  // open. Birth time also distinguishes reused inode numbers where supported.
+  let identity = file_id::get_file_id(&root)?;
+  let created = metadata.created().ok();
+  let key = Arc::new(Key { root, identity, created, ignore, recursive, debounce_ms });
+  let listener = Listener::new(callback)?;
   let watchers = Watchers::of(&env)?;
   let id = watchers.next_id;
   watchers.next_id += 1;
-  watchers.active.insert(id, debouncer);
+  // A debouncer can merge a later edit or rename into an older event,
+  // preserving its timestamp. Join only after the previous window has drained.
+  let group_id = if let Some(group) = watchers.groups.get(&key).and_then(|groups| groups.last())
+    && group.tree.try_lock().is_ok_and(|tree| tree.activity.lock().unwrap().can_share())
+  {
+    group.listeners.lock().unwrap().insert(id, listener);
+    group.id
+  } else {
+    let listeners = Arc::new(Mutex::new(HashMap::from([(id, listener)])));
+    let globs = Arc::new(build_glob_set(&key.ignore)?);
+    let tree = Arc::new(Mutex::new(tree::Tree::new(&key)?));
+    install(&key, &globs, &tree, &listeners)?;
+    watchers.groups.entry(key.clone()).or_default().push(Group { id, listeners, tree });
+    id
+  };
+  Ok(NativeSubscription { id, key, group_id })
+}
 
-  Ok(Subscription { id, running })
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use notify::Event;
+  use notify::event::{CreateKind, Flag};
+  use std::time::Instant;
+
+  #[test]
+  fn distinguishes_unpaired_rename_events() {
+    let kind = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+    assert_eq!(event_kind_to_type(&kind, 0, Path::new("Cargo.toml")), Some("create"));
+    assert_eq!(event_kind_to_type(&kind, 0, Path::new("missing-rename-source")), Some("delete"));
+  }
+
+  #[test]
+  fn reports_pathless_rescan_without_losing_other_events() {
+    let now = Instant::now();
+    let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+    let create = Event::new(EventKind::Create(CreateKind::File)).add_path("root/file".into());
+    let batch = vec![DebouncedEvent::new(rescan, now), DebouncedEvent::new(create, now)];
+    let (events, needs_rescan) = collect_events(&batch, &GlobSet::empty(), Path::new("root"));
+    assert!(needs_rescan);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1.event_type, "create");
+  }
 }

@@ -23,7 +23,7 @@
     "ResolveMessage": "readonly",
     "ShadowRealm": "readonly"
   },
-  "ignorePatterns": ["index.d.ts", "index.js"],
+  "ignorePatterns": ["binding.d.ts", "binding.js"],
   "rules": {
     "no-array-constructor": "error",
     "no-unused-expressions": "error",

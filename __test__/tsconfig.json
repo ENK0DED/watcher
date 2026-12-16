@@ -6,6 +6,7 @@
     "rootDir": ".",
     "types": ["bun"]
   },
+  "files": [],
   "include": ["*.ts"],
   "exclude": ["lib"]
 }

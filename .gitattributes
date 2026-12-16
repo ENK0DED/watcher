@@ -9,5 +9,5 @@
 *.debug text eol=lf
 
 # Generated codes
-index.js   linguist-detectable=false
-index.d.ts linguist-detectable=false
+binding.js   linguist-detectable=false
+binding.d.ts linguist-detectable=false
