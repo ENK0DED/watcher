@@ -86,28 +86,26 @@ const expectPlainError = (fn: () => unknown, message: string) => {
   expect((thrown as Error).message).toContain(message);
 };
 
-/** Helper to wait for events with timeout */
-const waitForEvents = (collector: { errors: Error[]; events: WatchEvent[] }, options: { minEvents?: number; timeout?: number } = {}): Promise<WatchEvent[]> => {
-  const { minEvents = 1, timeout = 2000 } = options;
+type Collector = { errors: Error[]; events: WatchEvent[] };
 
-  return new Promise((resolve, reject) => {
-    const startTime = Date.now();
+/** A root or parent notification can arrive in an earlier batch than the paths under test. */
+const waitForEvents = async (collector: Collector, paths: string[], timeout = 2000): Promise<WatchEvent[]> => {
+  const deadline = Date.now() + timeout;
+  while (collector.events.length < paths.length || !paths.every((target) => findEventByPath(collector.events, target))) {
+    if (collector.errors[0]) throw collector.errors[0];
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${JSON.stringify(paths)}. Received ${JSON.stringify(collector.events)}`);
+    }
+    await sleep(25);
+  }
 
-    const checkInterval = setInterval(async () => {
-      if (collector.events.length >= minEvents) {
-        clearInterval(checkInterval);
-
-        // Give a small delay for any additional events to arrive
-        await sleep(50);
-
-        resolve(collector.events);
-      } else if (Date.now() - startTime >= timeout) {
-        clearInterval(checkInterval);
-        reject(new Error(`Timeout waiting for events. Got ${collector.events.length.toString()}, expected ${minEvents.toString()}.`));
-      }
-    }, 50);
-  });
+  // Include adjacent batches in the ignore and event-type assertions.
+  await sleep(50);
+  if (collector.errors[0]) throw collector.errors[0];
+  return collector.events;
 };
+
+const waitForEvent = async (collector: Collector, target: string) => findEventByPath(await waitForEvents(collector, [target]), target);
 
 /** Callback for subscriptions whose events aren't checked */
 const noop = () => {
@@ -120,7 +118,7 @@ const createCollector = () => ({ errors: [] as Error[], events: [] as WatchEvent
 describe('watcher', () => {
   let testDirectory: string;
   let subscription: Subscription | undefined;
-  let collector: { errors: Error[]; events: WatchEvent[] };
+  let collector: Collector;
 
   const subscribeWithCollector = (directory: string, options?: { ignore?: string[] }) => {
     collector = createCollector();
@@ -133,6 +131,16 @@ describe('watcher', () => {
       options,
     );
     return subscription;
+  };
+
+  const subscribeToFixture = async () => {
+    subscribeWithCollector(testDirectory);
+    // FSEvents can still be batching the fixture's creation when the stream
+    // starts. Observe a later write on this stream before mutating the fixture.
+    const marker = getFilename(testDirectory);
+    await writeFile(marker, 'ready');
+    expectEventType(await waitForEvent(collector, marker), 'create');
+    collector.events = [];
   };
 
   beforeEach(async () => {
@@ -165,35 +173,29 @@ describe('watcher', () => {
       const filePath = getFilename(testDirectory);
       await writeFile(filePath, 'hello world');
 
-      expectEventType(findEventByPath(await waitForEvents(collector), filePath), 'create');
+      expectEventType(await waitForEvent(collector, filePath), 'create');
     });
 
     test('should emit when a file is updated', async () => {
       const filePath = getFilename(testDirectory);
       await writeFile(filePath, 'hello world');
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       await writeFile(filePath, 'updated content');
 
-      expectEventType(findEventByPath(await waitForEvents(collector), filePath), 'update');
+      expectEventType(await waitForEvent(collector, filePath), 'update');
     });
 
     test('should emit when a file is renamed', async () => {
       const sourcePath = getFilename(testDirectory);
       const destinationPath = getFilename(testDirectory);
       await writeFile(sourcePath, 'hello world');
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       await rename(sourcePath, destinationPath);
 
       // Renames are reported as a delete of the old path and a create of the new one
-      const events = await waitForEvents(collector, { minEvents: 2 });
+      const events = await waitForEvents(collector, [sourcePath, destinationPath]);
       expectEventType(findEventByPath(events, sourcePath), 'delete');
       expectEventType(findEventByPath(events, destinationPath), 'create');
     });
@@ -201,14 +203,11 @@ describe('watcher', () => {
     test('should emit when a file is deleted', async () => {
       const filePath = getFilename(testDirectory);
       await writeFile(filePath, 'hello world');
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       await unlink(filePath);
 
-      expectEventType(findEventByPath(await waitForEvents(collector), filePath), 'delete');
+      expectEventType(await waitForEvent(collector, filePath), 'delete');
     });
 
     test('should emit when multiple files are created rapidly', async () => {
@@ -220,7 +219,7 @@ describe('watcher', () => {
         await writeFile(filePath, 'content');
       }
 
-      const events = await waitForEvents(collector, { minEvents: 5 });
+      const events = await waitForEvents(collector, files);
       for (const filePath of files) {
         expectEventType(findEventByPath(events, filePath), 'create');
       }
@@ -235,22 +234,19 @@ describe('watcher', () => {
       const directoryPath = getFilename(testDirectory);
       await mkdir(directoryPath);
 
-      expectEventType(findEventByPath(await waitForEvents(collector), directoryPath), 'create');
+      expectEventType(await waitForEvent(collector, directoryPath), 'create');
     });
 
     test('should emit when a directory is renamed', async () => {
       const sourcePath = getFilename(testDirectory);
       const destinationPath = getFilename(testDirectory);
       await mkdir(sourcePath);
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       await rename(sourcePath, destinationPath);
 
       // Renames are reported as a delete of the old path and a create of the new one
-      const events = await waitForEvents(collector, { minEvents: 2 });
+      const events = await waitForEvents(collector, [sourcePath, destinationPath]);
       expectEventType(findEventByPath(events, sourcePath), 'delete');
       expectEventType(findEventByPath(events, destinationPath), 'create');
     });
@@ -258,14 +254,11 @@ describe('watcher', () => {
     test('should emit when a directory is deleted', async () => {
       const directoryPath = getFilename(testDirectory);
       await mkdir(directoryPath);
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       await rm(directoryPath, { recursive: true });
 
-      expectEventType(findEventByPath(await waitForEvents(collector), directoryPath), 'delete');
+      expectEventType(await waitForEvent(collector, directoryPath), 'delete');
     });
 
     test('should emit when nested directories are created', async () => {
@@ -275,7 +268,7 @@ describe('watcher', () => {
       const nestedPath = path.join(testDirectory, 'level1', 'level2', 'level3');
       await mkdir(nestedPath, { recursive: true });
 
-      const events = await waitForEvents(collector);
+      const events = await waitForEvents(collector, [path.join(testDirectory, 'level1')]);
 
       const level1Events = events.filter((event) => event.path.includes('level1'));
       expect(level1Events.length).toBeGreaterThan(0);
@@ -289,15 +282,12 @@ describe('watcher', () => {
     test('should emit when a sub-file is created', async () => {
       const subDirectory = getFilename(testDirectory);
       await mkdir(subDirectory);
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       const filePath = path.join(subDirectory, 'file.txt');
       await writeFile(filePath, 'hello world');
 
-      expectEventType(findEventByPath(await waitForEvents(collector), filePath), 'create');
+      expectEventType(await waitForEvent(collector, filePath), 'create');
     });
 
     test('should emit when a sub-file is updated', async () => {
@@ -305,14 +295,11 @@ describe('watcher', () => {
       await mkdir(subDirectory);
       const filePath = path.join(subDirectory, 'file.txt');
       await writeFile(filePath, 'hello world');
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       await writeFile(filePath, 'updated content');
 
-      expectEventType(findEventByPath(await waitForEvents(collector), filePath), 'update');
+      expectEventType(await waitForEvent(collector, filePath), 'update');
     });
 
     test('should emit when a sub-file is renamed', async () => {
@@ -321,15 +308,12 @@ describe('watcher', () => {
       const sourcePath = path.join(subDirectory, 'file1.txt');
       const destinationPath = path.join(subDirectory, 'file2.txt');
       await writeFile(sourcePath, 'hello world');
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       await rename(sourcePath, destinationPath);
 
       // Renames are reported as a delete of the old path and a create of the new one
-      const events = await waitForEvents(collector, { minEvents: 2 });
+      const events = await waitForEvents(collector, [sourcePath, destinationPath]);
       expectEventType(findEventByPath(events, sourcePath), 'delete');
       expectEventType(findEventByPath(events, destinationPath), 'create');
     });
@@ -339,14 +323,11 @@ describe('watcher', () => {
       await mkdir(subDirectory);
       const filePath = path.join(subDirectory, 'file.txt');
       await writeFile(filePath, 'hello world');
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       await unlink(filePath);
 
-      expectEventType(findEventByPath(await waitForEvents(collector), filePath), 'delete');
+      expectEventType(await waitForEvent(collector, filePath), 'delete');
     });
 
     test('should emit when a file is moved to a sub-directory', async () => {
@@ -354,16 +335,13 @@ describe('watcher', () => {
       await mkdir(subDirectory);
       const sourcePath = getFilename(testDirectory);
       await writeFile(sourcePath, 'hello world');
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       const destinationPath = path.join(subDirectory, 'moved.txt');
       await rename(sourcePath, destinationPath);
 
       // Moves are reported as a delete of the old path and a create of the new one
-      const events = await waitForEvents(collector, { minEvents: 2 });
+      const events = await waitForEvents(collector, [sourcePath, destinationPath]);
       expectEventType(findEventByPath(events, sourcePath), 'delete');
       expectEventType(findEventByPath(events, destinationPath), 'create');
     });
@@ -373,15 +351,12 @@ describe('watcher', () => {
     test('should emit when a sub-directory is created', async () => {
       const parentDirectory = getFilename(testDirectory);
       await mkdir(parentDirectory);
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       const subDirectory = path.join(parentDirectory, 'subdir');
       await mkdir(subDirectory);
 
-      expectEventType(findEventByPath(await waitForEvents(collector), subDirectory), 'create');
+      expectEventType(await waitForEvent(collector, subDirectory), 'create');
     });
 
     test('should emit when a sub-directory is deleted', async () => {
@@ -389,28 +364,22 @@ describe('watcher', () => {
       await mkdir(parentDirectory);
       const subDirectory = path.join(parentDirectory, 'subdir');
       await mkdir(subDirectory);
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       await rm(subDirectory, { recursive: true });
 
-      expectEventType(findEventByPath(await waitForEvents(collector), subDirectory), 'delete');
+      expectEventType(await waitForEvent(collector, subDirectory), 'delete');
     });
 
     test('should emit when a deeply nested file is created', async () => {
       const deepPath = path.join(testDirectory, 'a', 'b', 'c', 'd');
       await mkdir(deepPath, { recursive: true });
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       const filePath = path.join(deepPath, 'deep-file.txt');
       await writeFile(filePath, 'deep content');
 
-      expectEventType(findEventByPath(await waitForEvents(collector), filePath), 'create');
+      expectEventType(await waitForEvent(collector, filePath), 'create');
     });
   });
 
@@ -418,10 +387,7 @@ describe('watcher', () => {
     test('should emit when a symlink is created', async () => {
       const targetPath = getFilename(testDirectory);
       await writeFile(targetPath, 'target content');
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       const linkPath = getFilename(testDirectory);
       try {
@@ -432,7 +398,7 @@ describe('watcher', () => {
         return;
       }
 
-      expectEventType(findEventByPath(await waitForEvents(collector), linkPath), 'create');
+      expectEventType(await waitForEvent(collector, linkPath), 'create');
     });
 
     test('should emit when a symlink is deleted', async () => {
@@ -446,14 +412,11 @@ describe('watcher', () => {
         console.log('Symlink test skipped (not supported on this platform)');
         return;
       }
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       await unlink(linkPath);
 
-      expectEventType(findEventByPath(await waitForEvents(collector), linkPath), 'delete');
+      expectEventType(await waitForEvent(collector, linkPath), 'delete');
     });
   });
 
@@ -472,7 +435,7 @@ describe('watcher', () => {
       const ignoredFile = path.join(ignoredDirectory, 'ignored.txt');
       await writeFile(ignoredFile, 'ignored content');
 
-      const events = await waitForEvents(collector);
+      const events = await waitForEvents(collector, [normalFile]);
 
       // Normal file should have an event
       expect(findEventByPath(events, normalFile)).toBeDefined();
@@ -493,7 +456,7 @@ describe('watcher', () => {
       const normalFile = path.join(testDirectory, 'index.js');
       await writeFile(normalFile, 'code');
 
-      const events = await waitForEvents(collector);
+      const events = await waitForEvents(collector, [normalFile]);
 
       // Normal file should have an event
       expect(findEventByPath(events, normalFile)).toBeDefined();
@@ -512,7 +475,7 @@ describe('watcher', () => {
       await writeFile(normalFile, 'normal content');
       await writeFile(ignoredFile, 'ignored content');
 
-      const events = await waitForEvents(collector);
+      const events = await waitForEvents(collector, [normalFile]);
 
       // Normal file should have an event
       expect(findEventByPath(events, normalFile)).toBeDefined();
@@ -533,7 +496,7 @@ describe('watcher', () => {
       await writeFile(temporaryFile, 'tmp content');
       await writeFile(normalFile, 'normal content');
 
-      const events = await waitForEvents(collector);
+      const events = await waitForEvents(collector, [normalFile]);
 
       // Log file should NOT have an event
       expect(findEventByPath(events, logFile)).toBeUndefined();
@@ -557,7 +520,7 @@ describe('watcher', () => {
       const normalFile = path.join(testDirectory, 'index.js');
       await writeFile(normalFile, 'code');
 
-      const events = await waitForEvents(collector);
+      const events = await waitForEvents(collector, [normalFile]);
 
       // Normal file should have an event
       expect(findEventByPath(events, normalFile)).toBeDefined();
@@ -584,7 +547,7 @@ describe('watcher', () => {
       const normalFile = path.join(testDirectory, 'source.ts');
       await writeFile(normalFile, 'source code');
 
-      const events = await waitForEvents(collector);
+      const events = await waitForEvents(collector, [normalFile]);
 
       // Normal file should have an event
       expect(findEventByPath(events, normalFile)).toBeDefined();
@@ -620,8 +583,8 @@ describe('watcher', () => {
         const filePath = getFilename(testDirectory);
         await writeFile(filePath, 'content');
 
-        await waitForEvents(collector1);
-        await waitForEvents(collector2);
+        await waitForEvents(collector1, [filePath]);
+        await waitForEvents(collector2, [filePath]);
 
         // Collector 1 should have event for the file
         expect(findEventByPath(collector1.events, filePath)).toBeDefined();
@@ -660,8 +623,8 @@ describe('watcher', () => {
         await writeFile(file1, 'content1');
         await writeFile(file2, 'content2');
 
-        await waitForEvents(collector1);
-        await waitForEvents(collector2);
+        await waitForEvents(collector1, [file1]);
+        await waitForEvents(collector2, [file2]);
 
         // Collector 1 should have event for file1
         expect(findEventByPath(collector1.events, file1)).toBeDefined();
@@ -691,7 +654,7 @@ describe('watcher', () => {
       const file1 = getFilename(testDirectory);
       await writeFile(file1, 'before unsubscribe');
 
-      await waitForEvents(collector);
+      await waitForEvents(collector, [file1]);
       // File 1 should have an event
       expect(findEventByPath(collector.events, file1)).toBeDefined();
 
@@ -731,7 +694,7 @@ describe('watcher', () => {
       const filePath = getFilename(testDirectory);
       await writeFile(filePath, 'new content');
 
-      expect(findEventByPath(await waitForEvents(collector), filePath)).toBeDefined();
+      expect(await waitForEvent(collector, filePath)).toBeDefined();
     });
   });
 
@@ -783,7 +746,7 @@ describe('watcher', () => {
         await writeFile(filePath, `content ${index.toString()}`);
       }
 
-      const events = await waitForEvents(collector, { minEvents: 10, timeout: 5000 });
+      const events = await waitForEvents(collector, files, 5000);
       for (const filePath of files) {
         expect(findEventByPath(events, filePath)).toBeDefined();
       }
@@ -792,17 +755,14 @@ describe('watcher', () => {
     test('should handle rapid file updates', async () => {
       const filePath = getFilename(testDirectory);
       await writeFile(filePath, 'initial');
-      await sleep(100);
-
-      subscribeWithCollector(testDirectory);
-      await sleep(subscribeDelay);
+      await subscribeToFixture();
 
       for (let index = 0; index < 5; index++) {
         await writeFile(filePath, `update ${index.toString()}`);
         await sleep(10); // Small delay between operations
       }
 
-      expectEventType(findEventByPath(await waitForEvents(collector), filePath), 'update');
+      expectEventType(await waitForEvent(collector, filePath), 'update');
     });
 
     test('should handle create and immediate delete', async () => {
@@ -856,7 +816,7 @@ describe('watcher', () => {
       const filePath = getFilename(testDirectory);
       await writeFile(filePath, 'content');
 
-      expectEventType(findEventByPath(await waitForEvents(gcCollector), filePath), 'create');
+      expectEventType(await waitForEvent(gcCollector, filePath), 'create');
     });
 
     test('unsubscribe should be callable multiple times without error', () => {
