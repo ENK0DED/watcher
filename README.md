@@ -100,7 +100,7 @@ type WatchEvent = {
 
 Renames and moves are reported as a `delete` of the old path and a `create` of the new one. Paths are based on the real path of the watched directory, with symlinks resolved (on macOS, for example, `/tmp` is reported as `/private/tmp`).
 
-A file created and removed within the debounce window can produce a `delete` without a preceding `create`. A directory swap can end with a `delete` for a path that still exists. Check the affected paths on disk if you need their final state.
+On macOS, the first batch can include a `create` for a path created just before subscription. A file created and removed within the debounce window can produce a `delete` without a preceding `create`. A directory swap can end with a `delete` for a path that still exists. Check the affected paths on disk if you need their final state.
 
 ## Development
 
