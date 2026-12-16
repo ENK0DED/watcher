@@ -28,3 +28,10 @@ napi-build = "2"
 codegen-units = 1
 lto = true
 strip = "symbols"
+
+# Remove both overrides once a release includes notify-rs/notify#1120.
+# Use the same event types as the debouncer. The only source change since
+# 9.0.0 starts the first macOS FSEvents stream without replaying history.
+[patch.crates-io]
+notify = { git = "https://github.com/notify-rs/notify.git", rev = "ba202f05606204d6264f1dd809f831f67b5e379f" }
+notify-types = { git = "https://github.com/notify-rs/notify.git", rev = "ba202f05606204d6264f1dd809f831f67b5e379f" }
