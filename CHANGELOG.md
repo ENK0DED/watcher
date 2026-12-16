@@ -21,3 +21,4 @@
 
 - Node.js 24+, Bun 1.3.5+ and Node-API 10 remain supported. Existing string paths and callbacks require no changes.
 - Native builds use Notify 9, notify-debouncer-full 0.8 and napi-rs 3.17. The minimum Rust version remains 1.99.
+- Native builds temporarily pin Notify and its event types to [the upstream macOS startup fix](https://github.com/notify-rs/notify/commit/ba202f05606204d6264f1dd809f831f67b5e379f) until it ships on crates.io.
